@@ -118,9 +118,37 @@ static void FGCount(uint32_t *counter) {
     if (n <= 32 || (n & 15) == 0) FGPublishStatus();   // 别每次都走 IPC
 }
 
+// IconServices 自己的持久缓存对象（iOS 15 上 SpringBoard 进程内就有一份）。
+static id FGSystemIconCache(void) {
+    @try {
+        id manager = FGPrivateObject(objc_getClass("ISIconManager"), @selector(sharedInstance));
+        id cache = FGPrivateObject(manager, @selector(iconCache));
+        if (!cache) cache = FGPrivateObject(objc_getClass("ISIconCache"), @selector(defaultIconCache));
+        return cache;
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
 static NSString *FGResolveIconsCacheDir(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+
+    // 0. 直接问 IconServices：缓存对象的 cachePath，或 ISDefaults 的 cacheURL。
+    @try {
+        id cache = FGSystemIconCache();
+        NSString *p = FGPrivateObject(cache, @selector(cachePath));
+        if (![p isKindOfClass:[NSString class]]) {
+            NSURL *u = FGPrivateObject(cache, @selector(cacheURL));
+            p = [u isKindOfClass:[NSURL class]] ? u.path : nil;
+        }
+        if (![p isKindOfClass:[NSString class]]) {
+            id defaults = FGPrivateObject(objc_getClass("ISDefaults"), @selector(sharedInstance));
+            NSURL *u = FGPrivateObject(defaults, @selector(cacheURL));
+            p = [u isKindOfClass:[NSURL class]] ? u.path : nil;
+        }
+        if ([p isKindOfClass:[NSString class]] && p.length) [candidates addObject:p];
+    } @catch (__unused NSException *e) {}
 
     // 1. libcontainermanager：按 system group 标识解析真实路径（UUID 命名时必需）。
     // 返回值所有权未公开，只调用一次，不 free（避免对非堆指针 free 导致进程崩溃）。
@@ -204,16 +232,19 @@ int FGCurrentMode(void) {
 // force = YES 时，一旦标记文件被成功改写就 exit(0) 主动结束 iconservicesagent，
 // 让 launchd 拉起一个干净的进程 —— 这是"图标真的会变"的关键一步。
 static void InvalidateCache(BOOL force) {
-    if (!FGIsAgent) return;            // 只有 agent 管缓存；SpringBoard 绝不清缓存、绝不退出
     const int mode = FGCurrentMode();
     if (mode < 0) return;
 
     NSString *cacheDir = FGIconsCacheDir;
-    if (!cacheDir) {
+    if (!cacheDir && FGIsAgent) {
         NSLog(@"FlatGlass: icon cache directory not found; cannot invalidate cached icons.");
         return;
     }
-    NSString *markerPath = [cacheDir stringByAppendingPathComponent:kModeMarkerName];
+    // SpringBoard 找不到缓存目录时，标记文件放 jbroot 偏好目录，仍可调用 ISIconCache clear。
+    NSString *markerPath = cacheDir
+        ? [cacheDir stringByAppendingPathComponent:kModeMarkerName]
+        : [[FGStatusFilePath() stringByDeletingLastPathComponent]
+              stringByAppendingPathComponent:@"local.lumid.flatglass.springboard-cache-mode"];
     NSString *content    = [NSString stringWithFormat:@"1:%ld", (long)mode];
     NSString *existing   = [NSString stringWithContentsOfFile:markerPath
                                                      encoding:NSUTF8StringEncoding
@@ -230,8 +261,18 @@ static void InvalidateCache(BOOL force) {
     }
 
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *entries  = [fm contentsOfDirectoryAtPath:cacheDir error:NULL];
-    if (!entries && ![fm fileExistsAtPath:cacheDir]) return;
+
+    // 先走 IconServices 自己的 -[ISIconCache clear]（SpringBoard 里可用，不需要文件权限）。
+    @try {
+        id cache = FGSystemIconCache();
+        if ([cache respondsToSelector:@selector(clear)]) {
+            ((void (*)(id, SEL))objc_msgSend)(cache, @selector(clear));
+            FGNote([NSString stringWithFormat:@"ISIconCache clear called (mode %d)", mode]);
+        }
+    } @catch (__unused NSException *e) {}
+
+    NSArray *entries  = cacheDir ? [fm contentsOfDirectoryAtPath:cacheDir error:NULL] : @[];
+    if (cacheDir && !entries && ![fm fileExistsAtPath:cacheDir]) return;
 
     for (NSString *entry in entries) {
         if ([entry isEqualToString:kModeMarkerName]) continue;
@@ -249,6 +290,12 @@ static void InvalidateCache(BOOL force) {
         FGPublishStatus();
     }
     if (!wrote) FGNote([NSString stringWithFormat:@"cache marker write FAILED at %@", cacheDir]);
+    if (wrote && !FGIsAgent) {
+        // SpringBoard 绝不退出：让刷新模块重新加载主屏图标（marker 已一致，不会循环）。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ notify_post(kModeNotifyName.UTF8String); });
+        return;
+    }
     if (force && wrote) {
         exit(0);       // 主动退出，让系统重新拉起 agent 并重建图标缓存
     }
@@ -356,7 +403,8 @@ static void StartFlatGlassIconServices(void) {
                   && FGMethodIs(class_getInstanceMethod(FGResourceClass, @selector(imageName)), 0, "@", NULL, NULL);
         BOOL okCmp = canWrap && FGAppRecipeClass && IsImageRenderer(mCmp);
 
-        FGIconsCacheDir = FGResolveIconsCacheDir();
+        // SpringBoard 里别在 dylib 加载时就碰 IconServices 单例，等主线程跑起来再解析。
+        if (FGIsAgent) FGIconsCacheDir = FGResolveIconsCacheDir();
         FGStatusFlags = FGStatusLoaded
                       | (okRes ? FGStatusResource : 0)
                       | (okCmp ? FGStatusCompositor : 0)
@@ -399,6 +447,15 @@ static void StartFlatGlassIconServices(void) {
                 okRes, okCmp, FGIconsCacheDir ?: @"(none)"]);
         FGPublishStatus();
 
-        InvalidateCache(NO);
+        if (FGIsAgent) {
+            InvalidateCache(NO);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                FGIconsCacheDir = FGResolveIconsCacheDir();
+                if (FGIconsCacheDir) __atomic_or_fetch(&FGStatusFlags, FGStatusCacheFound, __ATOMIC_RELAXED);
+                FGNote([NSString stringWithFormat:@"SpringBoard cache=%@", FGIconsCacheDir ?: @"(none)"]);
+                InvalidateCache(NO);
+            });
+        }
     }
 }
