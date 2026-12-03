@@ -427,7 +427,7 @@ static BOOL WriteUnit(id self, SEL _cmd, id unit) {
     return ((BOOL (*)(id, SEL, id))FGOriginalWriteUnit)(self, _cmd, unit);
 }
 
-static void FGInstallCacheBypass(void) {
+__attribute__((unused)) static void FGInstallCacheBypass(void) {
     Class cacheClass = objc_getClass("ISIconCache");
     Class storeClass = objc_getClass("ISStore");
     SEL findSel = @selector(findStoreUnitForIcon:descriptor:UUID:validationToken:);
@@ -451,6 +451,97 @@ static void FGInstallCacheBypass(void) {
     }
     FGNote([NSString stringWithFormat:@"cache bypass find=%d add=%d write=%d",
             FGOriginalFindUnit != NULL, FGOriginalAddUnit != NULL, FGOriginalWriteUnit != NULL]);
+}
+
+#pragma mark - SpringBoard：直接加工主屏图标图片
+
+// test7 证实：iOS 15.4.1 + Dopamine-roothide 下图标由 iconservicesagent 生成，
+// 但它没有被注入（进程在、我们的状态文件不在）。于是改在 SpringBoard 里，
+// 对 -[SBLeafIcon generateIconImageWithInfo:] / -[SBIcon unmaskedIconImageWithInfo:]
+// 返回的 UIImage 做同样的玻璃边缘处理。agent 能注入的设备上（agent-status bit0）
+// 这条路自动让位，避免处理两次。
+typedef struct { CGSize size; double scale; double continuousCornerRadius; } FGSBIconImageInfo;
+static IMP FGOrigGenerate = NULL, FGOrigUnmasked = NULL;
+static int FGAgentStatusToken = -1;
+
+static BOOL FGAgentDoesTheWork(void) {
+    if (FGAgentStatusToken == -1 &&
+        notify_register_check("local.lumid.flatglass.agent-status", &FGAgentStatusToken) != NOTIFY_STATUS_OK) {
+        FGAgentStatusToken = -1;
+        return NO;
+    }
+    uint64_t st = 0;
+    notify_get_state(FGAgentStatusToken, &st);
+    return (st & 1) != 0;
+}
+
+static id FGProcessSBImage(id self, id image) {
+    const int mode = FGCurrentMode();
+    if (mode != 1 && mode != 3) return image;
+    Class appIcon = objc_getClass("SBApplicationIcon");
+    if (!appIcon || ![self isKindOfClass:appIcon]) return image;
+    if (FGAgentDoesTheWork()) return image;
+    Class uiImage = objc_getClass("UIImage");
+    if (!uiImage || ![image isKindOfClass:uiImage]) return image;
+    @try {
+        CGImageRef cg = ((CGImageRef (*)(id, SEL))objc_msgSend)(image, @selector(CGImage));
+        if (!cg) return image;
+        size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+        if (w != h || w < 16 || w > FG_MAX_PIXELS) return image;
+        CGFloat scale = ((CGFloat (*)(id, SEL))objc_msgSend)(image, @selector(scale));
+        if (!isnormal(scale) || scale <= 0) scale = 1;
+        FGCount(&FGComposedCalls);
+        CGImageRef out = mode == 1 ? NGCreateGlassedImage(cg) : NGCreateRimmedImage(cg);
+        if (!out) return image;
+        id result = ((id (*)(Class, SEL, CGImageRef, CGFloat, NSInteger))objc_msgSend)(
+            uiImage, @selector(imageWithCGImage:scale:orientation:), out, scale, 0);
+        CGImageRelease(out);
+        if (!result) return image;
+        FGCount(&FGRenderedIcons);
+        return result;
+    } @catch (__unused NSException *e) {
+        return image;
+    }
+}
+
+static id SBGenerate(id self, SEL _cmd, FGSBIconImageInfo info) {
+    id image = ((id (*)(id, SEL, FGSBIconImageInfo))FGOrigGenerate)(self, _cmd, info);
+    return FGProcessSBImage(self, image);
+}
+
+static id SBUnmasked(id self, SEL _cmd, FGSBIconImageInfo info) {
+    id image = ((id (*)(id, SEL, FGSBIconImageInfo))FGOrigUnmasked)(self, _cmd, info);
+    return FGProcessSBImage(self, image);
+}
+
+static BOOL FGIsIconInfoMethod(Method m) {
+    if (!m || method_getNumberOfArguments(m) != 3) return NO;
+    char ret[8] = {0}, arg[64] = {0};
+    method_getReturnType(m, ret, sizeof(ret));
+    method_getArgumentType(m, 2, arg, sizeof(arg));
+    // {SBIconImageInfo={CGSize=dd}dd}
+    return ret[0] == '@' && arg[0] == '{' && strstr(arg, "{CGSize=dd}dd}") != NULL;
+}
+
+static void FGInstallSpringBoardIconHooks(void) {
+    Class leaf = objc_getClass("SBLeafIcon");
+    Class icon = objc_getClass("SBIcon");
+    SEL gen = @selector(generateIconImageWithInfo:);
+    SEL unm = @selector(unmaskedIconImageWithInfo:);
+    Method mGen = leaf ? class_getInstanceMethod(leaf, gen) : NULL;
+    Method mUnm = icon ? class_getInstanceMethod(icon, unm) : NULL;
+    if (FGIsIconInfoMethod(mGen)) {
+        FGOrigGenerate = method_getImplementation(mGen);
+        class_replaceMethod(leaf, gen, (IMP)SBGenerate, method_getTypeEncoding(mGen));
+    }
+    if (FGIsIconInfoMethod(mUnm)) {
+        FGOrigUnmasked = method_getImplementation(mUnm);
+        class_replaceMethod(icon, unm, (IMP)SBUnmasked, method_getTypeEncoding(mUnm));
+    }
+    char arg[64] = {0};
+    if (mGen) method_getArgumentType(mGen, 2, arg, sizeof(arg));
+    FGNote([NSString stringWithFormat:@"SB icon hooks generate=%d unmasked=%d (%s)",
+            FGOrigGenerate != NULL, FGOrigUnmasked != NULL, arg]);
 }
 
 #pragma mark - SpringBoard：找出到底是谁在生成图标
@@ -553,12 +644,16 @@ static void StartFlatGlassIconServices(void) {
             return;
         }
 
+        if (!FGIsAgent) {
+            // SpringBoard：不动 IconServices，直接加工 SpringBoard 最终拿到的图标图片。
+            FGInstallSpringBoardIconHooks();
+            okRes = okCmp = NO;
+        }
         if (okRes) {
             FGOriginalResourceImage = method_getImplementation(mRes);
             class_replaceMethod(FGResourceClass, @selector(imageForSize:scale:),
                                 (IMP)ResourceImage, method_getTypeEncoding(mRes));
         }
-        if (!FGIsAgent) FGInstallCacheBypass();
         if (okCmp) {
             FGOriginalComposedImage = method_getImplementation(mCmp);
             class_replaceMethod(compositor, @selector(imageForSize:scale:),
