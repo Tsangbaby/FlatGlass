@@ -93,11 +93,13 @@ static void FGWriteStatusFile(void) {
 
 static void FGNote(NSString *note) {
     // 保留最近 4 条，便于在设置页看到整个过程。
-    NSMutableArray *parts = [[FGLastNote componentsSeparatedByString:@"\n"] mutableCopy];
-    [parts removeObject:@""];
-    [parts addObject:note];
-    while (parts.count > 4) [parts removeObjectAtIndex:0];
-    FGLastNote = [parts componentsJoinedByString:@"\n"];
+    @synchronized ([NSProcessInfo class]) {
+        NSMutableArray *parts = [[FGLastNote componentsSeparatedByString:@"\n"] mutableCopy];
+        [parts removeObject:@""];
+        [parts addObject:note];
+        while (parts.count > 4) [parts removeObjectAtIndex:0];
+        FGLastNote = [parts componentsJoinedByString:@"\n"];
+    }
     NSLog(@"FlatGlass: %@", note);
     FGWriteStatusFile();
 }

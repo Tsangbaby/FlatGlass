@@ -121,7 +121,7 @@ static NSString *FGDiagnosticsText(void) {
         long ago = [t isKindOfClass:[NSDate class]] ? (long)-[t timeIntervalSinceNow] : -1;
         [lines addObject:[NSString stringWithFormat:@"[%@ file] pid %@, %lds ago, flags %@, mode %@, composed %@, drawn %@",
             who, st[@"pid"], ago, st[@"flags"], st[@"mode"], st[@"composed"], st[@"drawn"]]];
-        if ([st[@"note"] length]) [lines addObject:[NSString stringWithFormat:@"  %@", st[@"note"]]];
+        for (NSString *n in [st[@"note"] componentsSeparatedByString:@"\n"]) if (n.length) [lines addObject:[@"  " stringByAppendingString:n]];
     }
     return [lines componentsJoinedByString:@"\n"];
 }
