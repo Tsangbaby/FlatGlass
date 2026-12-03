@@ -16,6 +16,10 @@
 #import "FGInternal.h"
 #import "FGPrivateCalls.h"
 #include <dlfcn.h>
+#include <unistd.h>
+#if defined(FG_ROOTHIDE) && FG_ROOTHIDE
+#include <roothide.h>
+#endif
 
 int  FGModeToken = -1;
 Class FGImageClass = Nil;
@@ -54,11 +58,49 @@ static uint32_t FGStatusFlags = 0;
 static uint32_t FGComposedCalls = 0;
 static uint32_t FGRenderedIcons = 0;
 
+// 运行在哪个进程：iconservicesagent（正常路径）或 SpringBoard（iOS 15 上图标
+// 可能在 SpringBoard 进程内合成，这里也挂同样的钩子，但不清缓存、不退出）。
+static BOOL FGIsAgent = NO;
+static NSMutableDictionary *FGFileStatus = nil;
+static NSString *FGLastNote = @"";
+
+// 诊断文件：越狱为注入进程开放了 jbroot/var/mobile 的读写，
+// 不依赖 notify（沙盒可能拦截 notify_set_state），设置页直接读这个文件。
+static NSString *FGStatusFilePath(void) {
+    NSString *name = FGIsAgent ? @"local.lumid.flatglass.status-agent.plist"
+                               : @"local.lumid.flatglass.status-springboard.plist";
+    NSString *path = [@"/var/mobile/Library/Preferences" stringByAppendingPathComponent:name];
+#if defined(FG_ROOTHIDE) && FG_ROOTHIDE
+    return jbroot(path);
+#else
+    return [@"/var/jb" stringByAppendingString:path];
+#endif
+}
+
+static void FGWriteStatusFile(void) {
+    @synchronized ([NSProcessInfo class]) {
+        if (!FGFileStatus) FGFileStatus = [NSMutableDictionary dictionary];
+        FGFileStatus[@"pid"] = @(getpid());
+        FGFileStatus[@"time"] = [NSDate date];
+        FGFileStatus[@"flags"] = @(__atomic_load_n(&FGStatusFlags, __ATOMIC_RELAXED));
+        FGFileStatus[@"mode"] = @(FGCurrentMode());
+        FGFileStatus[@"composed"] = @(__atomic_load_n(&FGComposedCalls, __ATOMIC_RELAXED));
+        FGFileStatus[@"drawn"] = @(__atomic_load_n(&FGRenderedIcons, __ATOMIC_RELAXED));
+        FGFileStatus[@"note"] = FGLastNote ?: @"";
+        [FGFileStatus writeToFile:FGStatusFilePath() atomically:YES];
+    }
+}
+
+static void FGNote(NSString *note) {
+    FGLastNote = note;
+    NSLog(@"FlatGlass: %@", note);
+    FGWriteStatusFile();
+}
+
 static void FGPublishStatus(void) {
     if (FGStatusToken == -1 &&
         notify_register_check("local.lumid.flatglass.agent-status", &FGStatusToken) != NOTIFY_STATUS_OK) {
         FGStatusToken = -1;
-        return;
     }
     uint64_t calls = __atomic_load_n(&FGComposedCalls, __ATOMIC_RELAXED);
     uint64_t drawn = __atomic_load_n(&FGRenderedIcons, __ATOMIC_RELAXED);
@@ -67,7 +109,8 @@ static void FGPublishStatus(void) {
     uint64_t state = (uint64_t)__atomic_load_n(&FGStatusFlags, __ATOMIC_RELAXED)
                    | ((uint64_t)((FGCurrentMode() + 1) & 0xF) << 8)
                    | (calls << 16) | (drawn << 32);
-    notify_set_state(FGStatusToken, state);
+    if (FGIsAgent) notify_set_state(FGStatusToken, state);
+    FGWriteStatusFile();
 }
 
 static void FGCount(uint32_t *counter) {
@@ -161,6 +204,7 @@ int FGCurrentMode(void) {
 // force = YES 时，一旦标记文件被成功改写就 exit(0) 主动结束 iconservicesagent，
 // 让 launchd 拉起一个干净的进程 —— 这是"图标真的会变"的关键一步。
 static void InvalidateCache(BOOL force) {
+    if (!FGIsAgent) return;            // 只有 agent 管缓存；SpringBoard 绝不清缓存、绝不退出
     const int mode = FGCurrentMode();
     if (mode < 0) return;
 
@@ -204,6 +248,7 @@ static void InvalidateCache(BOOL force) {
         __atomic_or_fetch(&FGStatusFlags, FGStatusInvalidated, __ATOMIC_RELAXED);
         FGPublishStatus();
     }
+    if (!wrote) FGNote([NSString stringWithFormat:@"cache marker write FAILED at %@", cacheDir]);
     if (force && wrote) {
         exit(0);       // 主动退出，让系统重新拉起 agent 并重建图标缓存
     }
@@ -289,7 +334,10 @@ static id ComposedImage(id self, SEL _cmd, CGSize size, double scale) {
 __attribute__((constructor))
 static void StartFlatGlassIconServices(void) {
     @autoreleasepool {
-        if (![[[NSProcessInfo processInfo] processName] isEqualToString:@"iconservicesagent"]) return;
+        NSString *proc = [[NSProcessInfo processInfo] processName];
+        FGIsAgent = [proc isEqualToString:@"iconservicesagent"];
+        if (!FGIsAgent && ![proc isEqualToString:@"SpringBoard"]) return;
+        FGNote([NSString stringWithFormat:@"loaded into %@", proc]);
 
         FGImageClass      = objc_getClass("IFImage");
         FGAppRecipeClass  = objc_getClass("ISiOSAppRecipe");
@@ -316,6 +364,8 @@ static void StartFlatGlassIconServices(void) {
         FGPublishStatus();
 
         if (!okRes && !okCmp) {
+            FGNote([NSString stringWithFormat:@"no compatible methods: IFImage=%d recipe=%d resource=%d compositor=%d",
+                    FGImageClass != Nil, FGAppRecipeClass != Nil, FGResourceClass != Nil, compositor != Nil]);
             NSLog(@"FlatGlass: compatible IconServices methods were not found (IFImage=%d ISiOSAppRecipe=%d ISAssetCatalogResource=%d ISCompositor=%d).",
                   FGImageClass != Nil, FGAppRecipeClass != Nil, FGResourceClass != Nil, compositor != Nil);
             return;
@@ -327,7 +377,7 @@ static void StartFlatGlassIconServices(void) {
             InvalidateCache(YES);
         }) != NOTIFY_STATUS_OK) {
             FGModeToken = -1;
-            NSLog(@"FlatGlass: mode notification registration failed; using system rendering.");
+            FGNote(@"mode notification registration failed");
             return;
         }
 
@@ -345,6 +395,8 @@ static void StartFlatGlassIconServices(void) {
         NSLog(@"FlatGlass: IconServices hooks installed (resource=%d compositor=%d) on iOS %@; mode=%d; cache=%@.",
               okRes, okCmp, [[NSProcessInfo processInfo] operatingSystemVersionString], FGCurrentMode(),
               FGIconsCacheDir ?: @"(not found)");
+        FGNote([NSString stringWithFormat:@"hooks resource=%d compositor=%d cache=%@",
+                okRes, okCmp, FGIconsCacheDir ?: @"(none)"]);
         FGPublishStatus();
 
         InvalidateCache(NO);

@@ -110,6 +110,19 @@ static NSString *FGDiagnosticsText(void) {
             agentMode ? [NSString stringWithFormat:@"%llu", agentMode - 1] : @"none ✗",
             (agent >> 16) & 0xFFFF, (agent >> 32) & 0xFFFF]];
     }
+    for (NSString *who in @[@"agent", @"springboard"]) {
+        NSString *file = [NSString stringWithFormat:@"/var/mobile/Library/Preferences/local.lumid.flatglass.status-%@.plist", who];
+        NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:FGJailPath(file)];
+        if (!st) {
+            [lines addObject:[NSString stringWithFormat:@"[%@ file] none", who]];
+            continue;
+        }
+        NSDate *t = st[@"time"];
+        long ago = [t isKindOfClass:[NSDate class]] ? (long)-[t timeIntervalSinceNow] : -1;
+        [lines addObject:[NSString stringWithFormat:@"[%@ file] pid %@, %lds ago, flags %@, mode %@, composed %@, drawn %@",
+            who, st[@"pid"], ago, st[@"flags"], st[@"mode"], st[@"composed"], st[@"drawn"]]];
+        if ([st[@"note"] length]) [lines addObject:[NSString stringWithFormat:@"  %@", st[@"note"]]];
+    }
     return [lines componentsJoinedByString:@"\n"];
 }
 

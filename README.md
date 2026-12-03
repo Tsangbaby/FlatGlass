@@ -1,6 +1,6 @@
 # FlatGlass 1.8.4 · RootHide 测试版 1
 
-FlatGlass 是主屏图标高光插件。此工程由 `local.lumid.flatglass_1.8.4_iphoneos-arm64.deb` 还原，保留原包身份和署名；`1.8.4+roothide.test3` 是此工作树的测试版本，不是原作者的发布包。
+FlatGlass 是主屏图标高光插件。此工程由 `local.lumid.flatglass_1.8.4_iphoneos-arm64.deb` 还原，保留原包身份和署名；`1.8.4+roothide.test4` 是此工作树的测试版本，不是原作者的发布包。
 
 ## 构建
 
@@ -10,7 +10,7 @@ FlatGlass 是主屏图标高光插件。此工程由 `local.lumid.flatglass_1.8.
 export THEOS=/path/to/roothide-theos
 gmake package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide \
   TARGET=iphone:clang:16.5:15.0 THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip
-python3 Scripts/validate_package.py packages/local.lumid.flatglass_1.8.4+roothide.test3_iphoneos-arm64e.deb
+python3 Scripts/validate_package.py packages/local.lumid.flatglass_1.8.4+roothide.test4_iphoneos-arm64e.deb
 ```
 
 `arm64` / `arm64e` 是 Mach-O 切片；`iphoneos-arm64e` 是 RootHide 的包架构。`15.0` 是最低编译部署目标，不是实际测试过的系统范围。也可显式选择 `THEOS_PACKAGE_SCHEME=rootless` 做传统 rootless 构建；请清理对象目录或用独立工作树，勿混用两方案的暂存目录或把两种包当作可互换。自动验证器针对本轮的 RootHide 候选。
