@@ -475,6 +475,25 @@ static BOOL FGAgentDoesTheWork(void) {
     return (st & 1) != 0;
 }
 
+// 原插件在 iOS 16 上加工的是 IconServices 给出的方形原图，再由 SpringBoard 套圆角。
+// 所以这里也先拿方形原图渲染，再用 SpringBoard 已遮罩图的 alpha 裁成圆角。
+static CGImageRef FGCreateClipped(CGImageRef rendered, CGImageRef masked) {
+    size_t w = CGImageGetWidth(masked), h = CGImageGetHeight(masked);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+    CGRect r = CGRectMake(0, 0, w, h);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, r, rendered);
+    CGContextSetBlendMode(ctx, kCGBlendModeDestinationIn);
+    CGContextDrawImage(ctx, r, masked);
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return out;
+}
+
 static id FGProcessSBImage(id self, id image) {
     const int mode = FGCurrentMode();
     if (mode != 1 && mode != 3) return image;
@@ -506,7 +525,29 @@ static id FGProcessSBImage(id self, id image) {
 
 static id SBGenerate(id self, SEL _cmd, FGSBIconImageInfo info) {
     id image = ((id (*)(id, SEL, FGSBIconImageInfo))FGOrigGenerate)(self, _cmd, info);
-    return FGProcessSBImage(self, image);
+    const int mode = FGCurrentMode();
+    Class appIcon = objc_getClass("SBApplicationIcon");
+    Class uiImage = objc_getClass("UIImage");
+    if ((mode != 1 && mode != 3) || !FGOrigUnmasked || !appIcon || ![self isKindOfClass:appIcon] ||
+        !uiImage || ![image isKindOfClass:uiImage] || FGAgentDoesTheWork()) return image;
+    @try {
+        id square = ((id (*)(id, SEL, FGSBIconImageInfo))FGOrigUnmasked)(self, @selector(unmaskedIconImageWithInfo:), info);
+        id glassed = FGProcessSBImage(self, square);
+        if (!glassed || glassed == square) return image;
+        CGImageRef masked = ((CGImageRef (*)(id, SEL))objc_msgSend)(image, @selector(CGImage));
+        CGImageRef g = ((CGImageRef (*)(id, SEL))objc_msgSend)(glassed, @selector(CGImage));
+        if (!masked || !g) return image;
+        CGImageRef out = FGCreateClipped(g, masked);
+        if (!out) return image;
+        CGFloat scale = ((CGFloat (*)(id, SEL))objc_msgSend)(image, @selector(scale));
+        if (!isnormal(scale) || scale <= 0) scale = 1;
+        id result = ((id (*)(Class, SEL, CGImageRef, CGFloat, NSInteger))objc_msgSend)(
+            uiImage, @selector(imageWithCGImage:scale:orientation:), out, scale, 0);
+        CGImageRelease(out);
+        return result ?: image;
+    } @catch (__unused NSException *e) {
+        return image;
+    }
 }
 
 static id SBUnmasked(id self, SEL _cmd, FGSBIconImageInfo info) {
