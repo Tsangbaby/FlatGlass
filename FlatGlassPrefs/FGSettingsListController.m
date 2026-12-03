@@ -15,6 +15,8 @@
 @interface FGSettingsListController : PSListController
 @end
 
+static NSString *FGDiagnosticsText(void);
+
 @implementation FGSettingsListController
 
 // 原 0x4000：手动做本地化，而不是靠 NSBundle 的默认机制。
@@ -56,7 +58,59 @@
             }];
         }
     }
+    // 末尾追加一个只有页脚的分组，显示诊断信息。每次重新加载设置页都会刷新。
+    static NSString *const kDiagID = @"FGDiagnostics";
+    PSSpecifier *diag = nil;
+    for (PSSpecifier *spec in _specifiers) {
+        if ([spec.identifier isEqualToString:kDiagID]) { diag = spec; break; }
+    }
+    if (!diag) {
+        diag = [PSSpecifier groupSpecifierWithID:kDiagID];
+        [_specifiers addObject:diag];
+    }
+    [diag setProperty:[@"Diagnostics\n" stringByAppendingString:FGDiagnosticsText()] forKey:@"footerText"];
     return _specifiers;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reloadSpecifiers];
+}
+
+// 诊断：读取两个注入库通过 notify state 报告的状态，拼成一段给用户看的文字。
+// 不需要终端或电脑，打开设置页就能判断卡在哪一步。
+static uint64_t FGReadState(const char *name) {
+    int token = -1;
+    uint64_t state = 0;
+    if (notify_register_check(name, &token) == NOTIFY_STATUS_OK) {
+        notify_get_state(token, &state);
+        notify_cancel(token);
+    }
+    return state;
+}
+
+static NSString *FGDiagnosticsText(void) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    const uint64_t sb = FGReadState("local.lumid.flatglass.springboard-status");
+    const uint64_t agent = FGReadState("local.lumid.flatglass.agent-status");
+    const uint64_t mode = FGReadState(FGModeNotification);
+
+    [lines addObject:[NSString stringWithFormat:@"SpringBoard: %@", sb ? @"injected ✓" : @"NOT injected ✗"]];
+    [lines addObject:[NSString stringWithFormat:@"Mode state: %@",
+        (mode >= 1 && mode <= 4) ? [NSString stringWithFormat:@"%llu (mode %llu) ✓", mode, mode - 1] : @"not published ✗"]];
+    if (!(agent & 1)) {
+        [lines addObject:@"iconservicesagent: NOT injected ✗ (or not started since boot; open an app and come back)"];
+    } else {
+        [lines addObject:[NSString stringWithFormat:@"iconservicesagent: injected ✓  hooks: resource %@ / compositor %@",
+            (agent & 2) ? @"✓" : @"✗", (agent & 4) ? @"✓" : @"✗"]];
+        [lines addObject:[NSString stringWithFormat:@"Icon cache dir: %@  cleared: %@",
+            (agent & 8) ? @"found ✓" : @"NOT found ✗", (agent & 16) ? @"yes" : @"no"]];
+        const uint64_t agentMode = (agent >> 8) & 0xF;
+        [lines addObject:[NSString stringWithFormat:@"Agent sees mode: %@  composed: %llu  drawn: %llu",
+            agentMode ? [NSString stringWithFormat:@"%llu", agentMode - 1] : @"none ✗",
+            (agent >> 16) & 0xFFFF, (agent >> 32) & 0xFFFF]];
+    }
+    return [lines componentsJoinedByString:@"\n"];
 }
 
 // 原 0x44e4：读 Mode，越界（<0 或 >3）当 0 处理。

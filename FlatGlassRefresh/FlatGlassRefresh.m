@@ -177,6 +177,14 @@ static void StartFlatGlassRefresh(void) {
         if (![processName isEqualToString:@"SpringBoard"]) return;
 
         notify_register_check(kReloadedNotifyName.UTF8String,  &RefreshStatusToken);
+
+        // 诊断：标记 SpringBoard 侧已注入；并长期持有 agent-status 的注册，
+        // 这样 iconservicesagent 空闲退出后它发布的状态也不会被 notifyd 回收。
+        static int springBoardStatusToken = -1, agentStatusToken = -1;
+        if (notify_register_check("local.lumid.flatglass.springboard-status", &springBoardStatusToken) == NOTIFY_STATUS_OK) {
+            notify_set_state(springBoardStatusToken, 1);
+        }
+        notify_register_check("local.lumid.flatglass.agent-status", &agentStatusToken);
         notify_register_check(kRefreshedNotifyName.UTF8String, &VisibleStatusToken);
 
         int token = 0;

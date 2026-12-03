@@ -15,6 +15,7 @@
 
 #import "FGInternal.h"
 #import "FGPrivateCalls.h"
+#include <dlfcn.h>
 
 int  FGModeToken = -1;
 Class FGImageClass = Nil;
@@ -29,6 +30,91 @@ static NSString *const kICSCacheDir =
     @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache";
 static NSString *const kModeMarkerName  = @".flatglass-mode";
 static NSString *const kModeNotifyName  = @"local.lumid.flatglass.iconservices-mode";
+static NSString *const kIconsCacheGroup = @"systemgroup.com.apple.lsd.iconscache";
+
+// 实际使用的图标缓存目录。iOS 15 上 SystemGroup 容器可能以 UUID 命名，
+// 写死的 systemgroup.com.apple.lsd.iconscache 路径不存在时缓存永远清不掉，
+// 系统一直返回旧图标——表现为"切换模式、注销都不生效"。启动时解析一次。
+static NSString *FGIconsCacheDir = nil;
+
+#pragma mark - 状态（供设置面板显示诊断）
+
+// local.lumid.flatglass.agent-status 的 64 位 state：
+//   bit0 已注入  bit1 资源钩子  bit2 合成钩子  bit3 找到缓存目录  bit4 已清过缓存
+//   bit8..11 当前模式+1   bit16..31 合成调用次数   bit32..47 实际绘制次数
+enum {
+    FGStatusLoaded      = 1u << 0,
+    FGStatusResource    = 1u << 1,
+    FGStatusCompositor  = 1u << 2,
+    FGStatusCacheFound  = 1u << 3,
+    FGStatusInvalidated = 1u << 4,
+};
+static int FGStatusToken = -1;
+static uint32_t FGStatusFlags = 0;
+static uint32_t FGComposedCalls = 0;
+static uint32_t FGRenderedIcons = 0;
+
+static void FGPublishStatus(void) {
+    if (FGStatusToken == -1 &&
+        notify_register_check("local.lumid.flatglass.agent-status", &FGStatusToken) != NOTIFY_STATUS_OK) {
+        FGStatusToken = -1;
+        return;
+    }
+    uint64_t calls = __atomic_load_n(&FGComposedCalls, __ATOMIC_RELAXED);
+    uint64_t drawn = __atomic_load_n(&FGRenderedIcons, __ATOMIC_RELAXED);
+    if (calls > 0xFFFF) calls = 0xFFFF;
+    if (drawn > 0xFFFF) drawn = 0xFFFF;
+    uint64_t state = (uint64_t)__atomic_load_n(&FGStatusFlags, __ATOMIC_RELAXED)
+                   | ((uint64_t)((FGCurrentMode() + 1) & 0xF) << 8)
+                   | (calls << 16) | (drawn << 32);
+    notify_set_state(FGStatusToken, state);
+}
+
+static void FGCount(uint32_t *counter) {
+    uint32_t n = __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
+    if (n <= 32 || (n & 15) == 0) FGPublishStatus();   // 别每次都走 IPC
+}
+
+static NSString *FGResolveIconsCacheDir(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+
+    // 1. libcontainermanager：按 system group 标识解析真实路径（UUID 命名时必需）。
+    // 返回值所有权未公开，只调用一次，不 free（避免对非堆指针 free 导致进程崩溃）。
+    typedef const char *(*FGGroupPathFn)(int, const char *, uint64_t *);
+    FGGroupPathFn groupPath = (FGGroupPathFn)dlsym(RTLD_DEFAULT, "container_system_group_path_for_identifier");
+    if (groupPath) {
+        uint64_t err = 0;
+        const char *root = groupPath(0, kIconsCacheGroup.UTF8String, &err);
+        if (root && root[0]) {
+            [candidates addObject:[[NSString stringWithUTF8String:root]
+                                   stringByAppendingPathComponent:@"Library/Caches/com.apple.IconsCache"]];
+        }
+    }
+    // 2. 新系统上的具名路径。
+    [candidates addObject:kICSCacheDir];
+    // 3. 老位置（进程 home 下）。
+    [candidates addObject:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/com.apple.IconsCache"]];
+    [candidates addObject:@"/var/mobile/Library/Caches/com.apple.IconsCache"];
+
+    for (NSString *path in candidates) {
+        BOOL dir = NO;
+        if ([fm fileExistsAtPath:path isDirectory:&dir] && dir) return path;
+    }
+
+    // 4. 最后手段：扫描 SystemGroup 容器的元数据。
+    NSString *base = @"/private/var/containers/Shared/SystemGroup";
+    for (NSString *entry in [fm contentsOfDirectoryAtPath:base error:NULL]) {
+        NSString *root = [base stringByAppendingPathComponent:entry];
+        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:
+            [root stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
+        if (![meta[@"MCMMetadataIdentifier"] isEqual:kIconsCacheGroup]) continue;
+        NSString *path = [root stringByAppendingPathComponent:@"Library/Caches/com.apple.IconsCache"];
+        BOOL dir = NO;
+        if ([fm fileExistsAtPath:path isDirectory:&dir] && dir) return path;
+    }
+    return nil;
+}
 
 #pragma mark - 工具
 
@@ -78,7 +164,12 @@ static void InvalidateCache(BOOL force) {
     const int mode = FGCurrentMode();
     if (mode < 0) return;
 
-    NSString *markerPath = [kICSCacheDir stringByAppendingPathComponent:kModeMarkerName];
+    NSString *cacheDir = FGIconsCacheDir;
+    if (!cacheDir) {
+        NSLog(@"FlatGlass: icon cache directory not found; cannot invalidate cached icons.");
+        return;
+    }
+    NSString *markerPath = [cacheDir stringByAppendingPathComponent:kModeMarkerName];
     NSString *content    = [NSString stringWithFormat:@"1:%ld", (long)mode];
     NSString *existing   = [NSString stringWithContentsOfFile:markerPath
                                                      encoding:NSUTF8StringEncoding
@@ -95,12 +186,12 @@ static void InvalidateCache(BOOL force) {
     }
 
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *entries  = [fm contentsOfDirectoryAtPath:kICSCacheDir error:NULL];
-    if (!entries && ![fm fileExistsAtPath:kICSCacheDir]) return;
+    NSArray *entries  = [fm contentsOfDirectoryAtPath:cacheDir error:NULL];
+    if (!entries && ![fm fileExistsAtPath:cacheDir]) return;
 
     for (NSString *entry in entries) {
         if ([entry isEqualToString:kModeMarkerName]) continue;
-        NSString *path = [kICSCacheDir stringByAppendingPathComponent:entry];
+        NSString *path = [cacheDir stringByAppendingPathComponent:entry];
         if (![fm removeItemAtPath:path error:NULL]) break;
     }
 
@@ -108,6 +199,11 @@ static void InvalidateCache(BOOL force) {
                            atomically:YES
                              encoding:NSUTF8StringEncoding
                                 error:NULL];
+    NSLog(@"FlatGlass: icon cache cleared for mode %d at %@ (marker %@).", mode, cacheDir, wrote ? @"written" : @"FAILED");
+    if (wrote) {
+        __atomic_or_fetch(&FGStatusFlags, FGStatusInvalidated, __ATOMIC_RELAXED);
+        FGPublishStatus();
+    }
     if (force && wrote) {
         exit(0);       // 主动退出，让系统重新拉起 agent 并重建图标缓存
     }
@@ -140,7 +236,10 @@ static id ResourceImage(id self, SEL _cmd, CGSize size, double scale) {
                         ? NGCreateGlassIconContent(catalog, name, (uint32_t)appearance, dims.pixelSide)
                         : NGCreateFlatIcon(catalog, name, (uint32_t)appearance, dims.pixelSide);
                     id wrapped = FGWrapImage(img, dims.imageScale);
-                    if (wrapped) return wrapped;
+                    if (wrapped) {
+                        FGCount(&FGRenderedIcons);
+                        return wrapped;
+                    }
                 }
             }
         } @catch (__unused NSException *e) {
@@ -156,6 +255,7 @@ static id ComposedImage(id self, SEL _cmd, CGSize size, double scale) {
     if (!FGOriginalComposedImage) return nil;
     id<FGPrivateImage> original =
         ((id (*)(id, SEL, CGSize, double))FGOriginalComposedImage)(self, _cmd, size, scale);
+    FGCount(&FGComposedCalls);
     const int mode = FGCurrentMode();
     if (mode != 1 && mode != 3) return original;
     @try {
@@ -175,7 +275,10 @@ static id ComposedImage(id self, SEL _cmd, CGSize size, double scale) {
         if (!isnormal(srcScale) || srcScale <= 0) return original;
         FGComposedStyle style = FGComposedStyleForMode(mode, mode == 1 && FGHasLayeredPrimaryResource(self));
         CGImageRef out = style == FGRenderGlassed ? NGCreateGlassedImage(cg) : NGCreateRimmedImage(cg);
-        return FGWrapImage(out, srcScale) ?: original;
+        id wrapped = FGWrapImage(out, srcScale);
+        if (!wrapped) return original;
+        FGCount(&FGRenderedIcons);
+        return wrapped;
     } @catch (__unused NSException *e) {
         return original;
     }
@@ -205,6 +308,13 @@ static void StartFlatGlassIconServices(void) {
                   && FGMethodIs(class_getInstanceMethod(FGResourceClass, @selector(imageName)), 0, "@", NULL, NULL);
         BOOL okCmp = canWrap && FGAppRecipeClass && IsImageRenderer(mCmp);
 
+        FGIconsCacheDir = FGResolveIconsCacheDir();
+        FGStatusFlags = FGStatusLoaded
+                      | (okRes ? FGStatusResource : 0)
+                      | (okCmp ? FGStatusCompositor : 0)
+                      | (FGIconsCacheDir ? FGStatusCacheFound : 0);
+        FGPublishStatus();
+
         if (!okRes && !okCmp) {
             NSLog(@"FlatGlass: compatible IconServices methods were not found (IFImage=%d ISiOSAppRecipe=%d ISAssetCatalogResource=%d ISCompositor=%d).",
                   FGImageClass != Nil, FGAppRecipeClass != Nil, FGResourceClass != Nil, compositor != Nil);
@@ -213,6 +323,7 @@ static void StartFlatGlassIconServices(void) {
 
         if (notify_register_dispatch(kModeNotifyName.UTF8String, &FGModeToken,
                                      dispatch_get_main_queue(), ^(__unused int token) {
+            FGPublishStatus();
             InvalidateCache(YES);
         }) != NOTIFY_STATUS_OK) {
             FGModeToken = -1;
@@ -231,8 +342,10 @@ static void StartFlatGlassIconServices(void) {
                                 (IMP)ComposedImage, method_getTypeEncoding(mCmp));
         }
 
-        NSLog(@"FlatGlass: IconServices hooks installed (resource=%d compositor=%d) on iOS %@; mode=%d.",
-              okRes, okCmp, [[NSProcessInfo processInfo] operatingSystemVersionString], FGCurrentMode());
+        NSLog(@"FlatGlass: IconServices hooks installed (resource=%d compositor=%d) on iOS %@; mode=%d; cache=%@.",
+              okRes, okCmp, [[NSProcessInfo processInfo] operatingSystemVersionString], FGCurrentMode(),
+              FGIconsCacheDir ?: @"(not found)");
+        FGPublishStatus();
 
         InvalidateCache(NO);
     }
