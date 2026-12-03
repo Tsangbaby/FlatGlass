@@ -23,6 +23,32 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import "../Shared/FGPreferences.h"
+#include <signal.h>
+#include <string.h>
+#include <sys/sysctl.h>
+#include <stdlib.h>
+
+// 结束正在运行的 iconservicesagent。它通常在插件安装之前就已启动，
+// 注销（respring）不会重启它，越狱环境只在进程启动时注入，
+// 所以不重启它插件永远不会被加载。返回结束的进程数。
+static int FGKillIconServicesAgent(void) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) return 0;
+    size += size / 4;
+    struct kinfo_proc *procs = malloc(size);
+    if (!procs) return 0;
+    int killed = 0;
+    if (sysctl(mib, 4, procs, &size, NULL, 0) == 0) {
+        size_t count = size / sizeof(struct kinfo_proc);
+        for (size_t i = 0; i < count; i++) {
+            if (strncmp(procs[i].kp_proc.p_comm, "iconservicesagent", MAXCOMLEN) != 0) continue;
+            if (kill(procs[i].kp_proc.p_pid, SIGKILL) == 0) killed++;
+        }
+    }
+    free(procs);
+    return killed;
+}
 
 // ── 全局状态（对应原 __DATA 段） ────────────────────────────────────────────
 static int      RefreshStatusToken = -1;   // 0xc110
@@ -260,11 +286,27 @@ static void StartFlatGlassRefresh(void) {
         // 读取已保存的模式自行发布。延迟几秒，给正常运行的守护进程先发布的机会。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            if (FGModeStatePublished()) return;
-            FGMode mode = FGReadMode();
-            BOOL ok = FGPublishModeState(mode);
-            NSLog(@"FlatGlass: mode daemon has not published a state; SpringBoard published mode %d (%@).",
-                  (int)mode, ok ? @"ok" : @"failed");
+            if (!FGModeStatePublished()) {
+                FGMode mode = FGReadMode();
+                BOOL ok = FGPublishModeState(mode);
+                NSLog(@"FlatGlass: mode daemon has not published a state; SpringBoard published mode %d (%@).",
+                      (int)mode, ok ? @"ok" : @"failed");
+            }
+
+            // 运行中的 iconservicesagent 若没有报告“已注入”，说明它是插件安装前
+            // 启动的旧进程：结束它让 launchd 以注入状态重新拉起，再刷新主屏图标。
+            uint64_t agent = 0;
+            if (agentStatusToken != -1) notify_get_state(agentStatusToken, &agent);
+            if (!(agent & 1)) {
+                int killed = FGKillIconServicesAgent();
+                NSLog(@"FlatGlass: iconservicesagent had not loaded FlatGlass; restarted %d process(es).", killed);
+                if (killed > 0) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        notify_post(FGModeNotification);   // 触发上面的图标刷新流程
+                    });
+                }
+            }
         });
     }
 }

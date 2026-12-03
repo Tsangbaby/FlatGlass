@@ -27,6 +27,8 @@ case "$1" in
     if ! "$prefix/usr/libexec/flatglass" --disable; then
       printf '%s\n' 'FlatGlass: --disable failed; continuing package removal.' >&2
     fi
+    # Drop the hook from the running agent so original icons come back.
+    killall -9 iconservicesagent >/dev/null 2>&1 || :
     ;;
 esac
 exit 0
