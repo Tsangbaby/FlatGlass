@@ -17,6 +17,8 @@
 #import "FGPrivateCalls.h"
 #include <dlfcn.h>
 #include <unistd.h>
+#include <sys/sysctl.h>
+#include <stdlib.h>
 #if defined(FG_ROOTHIDE) && FG_ROOTHIDE
 #include <roothide.h>
 #endif
@@ -87,7 +89,12 @@ static void FGWriteStatusFile(void) {
         FGFileStatus[@"composed"] = @(__atomic_load_n(&FGComposedCalls, __ATOMIC_RELAXED));
         FGFileStatus[@"drawn"] = @(__atomic_load_n(&FGRenderedIcons, __ATOMIC_RELAXED));
         FGFileStatus[@"note"] = FGLastNote ?: @"";
-        [FGFileStatus writeToFile:FGStatusFilePath() atomically:YES];
+        BOOL ok = [FGFileStatus writeToFile:FGStatusFilePath() atomically:YES];
+        if (FGIsAgent && FGIconsCacheDir) {
+            // agent 不一定能写 jbroot：再写一份到它自己拥有的缓存目录，SpringBoard 会转抄。
+            [FGFileStatus writeToFile:[FGIconsCacheDir stringByAppendingPathComponent:@".flatglass-status.plist"] atomically:YES];
+        }
+        (void)ok;
     }
 }
 
@@ -97,7 +104,7 @@ static void FGNote(NSString *note) {
         NSMutableArray *parts = [[FGLastNote componentsSeparatedByString:@"\n"] mutableCopy];
         [parts removeObject:@""];
         [parts addObject:note];
-        while (parts.count > 4) [parts removeObjectAtIndex:0];
+        while (parts.count > 6) [parts removeObjectAtIndex:0];
         FGLastNote = [parts componentsJoinedByString:@"\n"];
     }
     NSLog(@"FlatGlass: %@", note);
@@ -399,8 +406,10 @@ static BOOL FGEffectActive(void) {
     return mode >= 0 && mode != 2;
 }
 
+static BOOL FGBypassEnabled = NO;   // test6 证明：未命中会转给图标服务进程重试，不会在 SpringBoard 合成
+
 static BOOL FindUnit(id self, SEL _cmd, id icon, id descriptor, id *uuid, id *token) {
-    if (FGEffectActive()) {
+    if (FGBypassEnabled && FGEffectActive()) {
         uint32_t n = __atomic_add_fetch(&FGBypassedLookups, 1, __ATOMIC_RELAXED);
         if (n == 1 || (n & 63) == 0) FGNote([NSString stringWithFormat:@"cache lookups bypassed: %u", n]);
         return NO;
@@ -409,12 +418,12 @@ static BOOL FindUnit(id self, SEL _cmd, id icon, id descriptor, id *uuid, id *to
 }
 
 static id AddUnit(id self, SEL _cmd, id data) {
-    if (FGEffectActive()) return nil;
+    if (FGBypassEnabled && FGEffectActive()) return nil;
     return ((id (*)(id, SEL, id))FGOriginalAddUnit)(self, _cmd, data);
 }
 
 static BOOL WriteUnit(id self, SEL _cmd, id unit) {
-    if (FGEffectActive()) return NO;
+    if (FGBypassEnabled && FGEffectActive()) return NO;
     return ((BOOL (*)(id, SEL, id))FGOriginalWriteUnit)(self, _cmd, unit);
 }
 
@@ -442,6 +451,49 @@ static void FGInstallCacheBypass(void) {
     }
     FGNote([NSString stringWithFormat:@"cache bypass find=%d add=%d write=%d",
             FGOriginalFindUnit != NULL, FGOriginalAddUnit != NULL, FGOriginalWriteUnit != NULL]);
+}
+
+#pragma mark - SpringBoard：找出到底是谁在生成图标
+
+static NSString *FGIconProcesses(void) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || !size) return @"?";
+    size += size / 4;
+    struct kinfo_proc *procs = malloc(size);
+    if (!procs) return @"?";
+    NSMutableArray *found = [NSMutableArray array];
+    if (sysctl(mib, 4, procs, &size, NULL, 0) == 0) {
+        for (size_t i = 0; i < size / sizeof(struct kinfo_proc); i++) {
+            NSString *n = [NSString stringWithUTF8String:procs[i].kp_proc.p_comm] ?: @"";
+            NSString *l = n.lowercaseString;
+            if ([l containsString:@"icon"] || [l isEqualToString:@"lsd"])
+                [found addObject:[NSString stringWithFormat:@"%@(%d)", n, procs[i].kp_proc.p_pid]];
+        }
+    }
+    free(procs);
+    return found.count ? [found componentsJoinedByString:@" "] : @"(none)";
+}
+
+static void FGSurveyIconPipeline(void) {
+    @try {
+        id manager = FGPrivateObject(objc_getClass("ISIconManager"), @selector(sharedInstance));
+        NSString *svc = FGPrivateObject(objc_getClass("ISIconManager"), @selector(serviceName));
+        NSXPCConnection *conn = FGPrivateObject(manager, @selector(connection));
+        NSString *connName = [conn isKindOfClass:[NSXPCConnection class]] ? conn.serviceName : nil;
+        int connPid = [conn isKindOfClass:[NSXPCConnection class]] ? conn.processIdentifier : 0;
+        FGNote([NSString stringWithFormat:@"svc=%@ conn=%@ pid=%d", svc ?: @"?", connName ?: @"-", connPid]);
+    } @catch (__unused NSException *e) {}
+    FGNote([NSString stringWithFormat:@"procs: %@", FGIconProcesses()]);
+    // 转抄 agent 写在缓存目录里的状态（SpringBoard 能读那个目录）。
+    if (FGIconsCacheDir) {
+        NSDictionary *agent = [NSDictionary dictionaryWithContentsOfFile:
+            [FGIconsCacheDir stringByAppendingPathComponent:@".flatglass-status.plist"]];
+        FGNote(agent ? [NSString stringWithFormat:@"agent(cache) pid %@ composed %@ drawn %@ %@",
+                        agent[@"pid"], agent[@"composed"], agent[@"drawn"],
+                        [[agent[@"note"] componentsSeparatedByString:@"\n"] lastObject] ?: @""]
+                     : @"agent(cache) none");
+    }
 }
 
 #pragma mark - 入口
@@ -491,6 +543,10 @@ static void StartFlatGlassIconServices(void) {
                                      dispatch_get_main_queue(), ^(__unused int token) {
             FGPublishStatus();
             InvalidateCache(YES);
+            if (!FGIsAgent) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ FGSurveyIconPipeline(); });
+            }
         }) != NOTIFY_STATUS_OK) {
             FGModeToken = -1;
             FGNote(@"mode notification registration failed");
@@ -524,6 +580,11 @@ static void StartFlatGlassIconServices(void) {
                 if (FGIconsCacheDir) __atomic_or_fetch(&FGStatusFlags, FGStatusCacheFound, __ATOMIC_RELAXED);
                 FGNote([NSString stringWithFormat:@"SpringBoard cache=%@", FGIconsCacheDir ?: @"(none)"]);
                 InvalidateCache(NO);
+            });
+            // 启动 20 秒后（图标都加载过了）做一次全链路普查，设置页可见。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                FGSurveyIconPipeline();
             });
         }
     }
