@@ -17,7 +17,7 @@ import zlib
 
 
 PACKAGE = "local.lumid.flatglass"
-VERSION = "1.8.4+roothide.test1"
+VERSION = "1.8.4+roothide.test9"
 ARCH = "iphoneos-arm64e"
 TWEAKS = "Library/MobileSubstrate/DynamicLibraries"
 BUNDLE = "Library/PreferenceBundles/FlatGlassPrefs.bundle"
@@ -118,15 +118,16 @@ def plist(entries, name):
 
 
 def check_filter(entries, name, executable):
+    executables = executable if isinstance(executable, tuple) else (executable,)
     data = required(entries, name)
     if data.lstrip().startswith(b"{"):
         # Restricted to the original OpenStep filter schema, not a generic plist parser.
         source = re.sub(r"/\*.*?\*/|//[^\n]*", "", data.decode("utf-8"), flags=re.S)
-        token = re.escape(executable)
-        syntax = r'\{\s*Filter\s*=\s*\{\s*Executables\s*=\s*\(\s*(?:"%s"|%s)\s*,?\s*\)\s*;\s*\}\s*;\s*\}'
-        check(re.fullmatch(syntax % (token, token), source.strip()), f"invalid OpenStep filter {name}")
+        items = r'\s*,\s*'.join(r'(?:"%s"|%s)' % (re.escape(e), re.escape(e)) for e in executables)
+        syntax = r'\{\s*Filter\s*=\s*\{\s*Executables\s*=\s*\(\s*%s\s*,?\s*\)\s*;\s*\}\s*;\s*\}'
+        check(re.fullmatch(syntax % items, source.strip()), f"invalid OpenStep filter {name}")
     else:
-        check(plist(entries, name) == {"Filter": {"Executables": [executable]}},
+        check(plist(entries, name) == {"Filter": {"Executables": list(executables)}},
               f"wrong executable filter in {name}")
 
 
@@ -273,7 +274,7 @@ def validate(deb):
                 check(ROOTLESS not in content, f"rootless /var/jb reference in {name!r}")
     check_control(control)
     print(f"Package: {PACKAGE} {VERSION} {ARCH}")
-    for tweak, executable in (("FlatGlassIconServices", "iconservicesagent"), ("FlatGlassRefresh", "SpringBoard")):
+    for tweak, executable in (("FlatGlassIconServices", ("iconservicesagent", "SpringBoard")), ("FlatGlassRefresh", "SpringBoard")):
         stem = f"{TWEAKS}/{tweak}"
         check_filter(payload, stem + ".plist", executable)
         check_macho(required(payload, stem + ".dylib"), stem + ".dylib", 6)

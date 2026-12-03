@@ -3,6 +3,8 @@ name: Build FlatGlass RootHide package
 on:
   push:
     branches: [build/roothide-test1]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

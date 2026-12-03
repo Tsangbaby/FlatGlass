@@ -22,3 +22,7 @@ if [ "$stopped" = 0 ]; then
 fi
 
 launchctl bootstrap system "$job" || launchctl load "$job"
+
+# iconservicesagent is usually already running and a respring does not restart
+# it, so the hook would never load. Restart it; launchd relaunches it on demand.
+killall -9 iconservicesagent >/dev/null 2>&1 || :
