@@ -92,7 +92,12 @@ static void FGWriteStatusFile(void) {
 }
 
 static void FGNote(NSString *note) {
-    FGLastNote = note;
+    // 保留最近 4 条，便于在设置页看到整个过程。
+    NSMutableArray *parts = [[FGLastNote componentsSeparatedByString:@"\n"] mutableCopy];
+    [parts removeObject:@""];
+    [parts addObject:note];
+    while (parts.count > 4) [parts removeObjectAtIndex:0];
+    FGLastNote = [parts componentsJoinedByString:@"\n"];
     NSLog(@"FlatGlass: %@", note);
     FGWriteStatusFile();
 }
@@ -241,7 +246,7 @@ static void InvalidateCache(BOOL force) {
         return;
     }
     // SpringBoard 找不到缓存目录时，标记文件放 jbroot 偏好目录，仍可调用 ISIconCache clear。
-    NSString *markerPath = cacheDir
+    NSString *markerPath = (cacheDir && FGIsAgent)
         ? [cacheDir stringByAppendingPathComponent:kModeMarkerName]
         : [[FGStatusFilePath() stringByDeletingLastPathComponent]
               stringByAppendingPathComponent:@"local.lumid.flatglass.springboard-cache-mode"];
@@ -271,8 +276,8 @@ static void InvalidateCache(BOOL force) {
         }
     } @catch (__unused NSException *e) {}
 
-    NSArray *entries  = cacheDir ? [fm contentsOfDirectoryAtPath:cacheDir error:NULL] : @[];
-    if (cacheDir && !entries && ![fm fileExistsAtPath:cacheDir]) return;
+    NSArray *entries  = (cacheDir && FGIsAgent) ? [fm contentsOfDirectoryAtPath:cacheDir error:NULL] : @[];
+    if (FGIsAgent && cacheDir && !entries && ![fm fileExistsAtPath:cacheDir]) return;
 
     for (NSString *entry in entries) {
         if ([entry isEqualToString:kModeMarkerName]) continue;
@@ -376,6 +381,67 @@ static id ComposedImage(id self, SEL _cmd, CGSize size, double scale) {
     }
 }
 
+#pragma mark - SpringBoard：绕过持久图标缓存
+
+// iOS 15 上 SpringBoard 在进程内合成图标，但先查 lsd 的持久缓存；那个目录对
+// SpringBoard 只读，清不掉，命中的都是旧图标。效果开启时：查缓存一律当未命中
+// （强制重新合成，走我们的钩子），并且不把加工过的图标写回缓存，
+// 这样关闭效果后缓存里仍然是原版图标。
+static IMP FGOriginalFindUnit = NULL;
+static IMP FGOriginalAddUnit = NULL;
+static IMP FGOriginalWriteUnit = NULL;
+static uint32_t FGBypassedLookups = 0;
+
+static BOOL FGEffectActive(void) {
+    const int mode = FGCurrentMode();
+    return mode >= 0 && mode != 2;
+}
+
+static BOOL FindUnit(id self, SEL _cmd, id icon, id descriptor, id *uuid, id *token) {
+    if (FGEffectActive()) {
+        uint32_t n = __atomic_add_fetch(&FGBypassedLookups, 1, __ATOMIC_RELAXED);
+        if (n == 1 || (n & 63) == 0) FGNote([NSString stringWithFormat:@"cache lookups bypassed: %u", n]);
+        return NO;
+    }
+    return ((BOOL (*)(id, SEL, id, id, id *, id *))FGOriginalFindUnit)(self, _cmd, icon, descriptor, uuid, token);
+}
+
+static id AddUnit(id self, SEL _cmd, id data) {
+    if (FGEffectActive()) return nil;
+    return ((id (*)(id, SEL, id))FGOriginalAddUnit)(self, _cmd, data);
+}
+
+static BOOL WriteUnit(id self, SEL _cmd, id unit) {
+    if (FGEffectActive()) return NO;
+    return ((BOOL (*)(id, SEL, id))FGOriginalWriteUnit)(self, _cmd, unit);
+}
+
+static void FGInstallCacheBypass(void) {
+    Class cacheClass = objc_getClass("ISIconCache");
+    Class storeClass = objc_getClass("ISStore");
+    SEL findSel = @selector(findStoreUnitForIcon:descriptor:UUID:validationToken:);
+    Method mFind = cacheClass ? class_getInstanceMethod(cacheClass, findSel) : NULL;
+    Method mAdd = storeClass ? class_getInstanceMethod(storeClass, @selector(addUnitWithData:)) : NULL;
+    Method mWrite = storeClass ? class_getInstanceMethod(storeClass, @selector(writeStoreUnit:)) : NULL;
+    const char *findType = mFind ? method_getTypeEncoding(mFind) : NULL;
+    BOOL okFind = findType && (findType[0] == 'B' || findType[0] == 'c') && method_getNumberOfArguments(mFind) == 6;
+    if (okFind) {
+        FGOriginalFindUnit = method_getImplementation(mFind);
+        class_replaceMethod(cacheClass, findSel, (IMP)FindUnit, findType);
+    }
+    if (mAdd && method_getNumberOfArguments(mAdd) == 3 && method_getTypeEncoding(mAdd)[0] == '@') {
+        FGOriginalAddUnit = method_getImplementation(mAdd);
+        class_replaceMethod(storeClass, @selector(addUnitWithData:), (IMP)AddUnit, method_getTypeEncoding(mAdd));
+    }
+    const char *writeType = mWrite ? method_getTypeEncoding(mWrite) : NULL;
+    if (writeType && (writeType[0] == 'B' || writeType[0] == 'c') && method_getNumberOfArguments(mWrite) == 3) {
+        FGOriginalWriteUnit = method_getImplementation(mWrite);
+        class_replaceMethod(storeClass, @selector(writeStoreUnit:), (IMP)WriteUnit, writeType);
+    }
+    FGNote([NSString stringWithFormat:@"cache bypass find=%d add=%d write=%d",
+            FGOriginalFindUnit != NULL, FGOriginalAddUnit != NULL, FGOriginalWriteUnit != NULL]);
+}
+
 #pragma mark - 入口
 
 __attribute__((constructor))
@@ -434,6 +500,7 @@ static void StartFlatGlassIconServices(void) {
             class_replaceMethod(FGResourceClass, @selector(imageForSize:scale:),
                                 (IMP)ResourceImage, method_getTypeEncoding(mRes));
         }
+        if (!FGIsAgent) FGInstallCacheBypass();
         if (okCmp) {
             FGOriginalComposedImage = method_getImplementation(mCmp);
             class_replaceMethod(compositor, @selector(imageForSize:scale:),
