@@ -206,7 +206,8 @@ static void StartFlatGlassIconServices(void) {
         BOOL okCmp = canWrap && FGAppRecipeClass && IsImageRenderer(mCmp);
 
         if (!okRes && !okCmp) {
-            NSLog(@"FlatGlass: compatible IconServices methods were not found.");
+            NSLog(@"FlatGlass: compatible IconServices methods were not found (IFImage=%d ISiOSAppRecipe=%d ISAssetCatalogResource=%d ISCompositor=%d).",
+                  FGImageClass != Nil, FGAppRecipeClass != Nil, FGResourceClass != Nil, compositor != Nil);
             return;
         }
 
@@ -229,6 +230,9 @@ static void StartFlatGlassIconServices(void) {
             class_replaceMethod(compositor, @selector(imageForSize:scale:),
                                 (IMP)ComposedImage, method_getTypeEncoding(mCmp));
         }
+
+        NSLog(@"FlatGlass: IconServices hooks installed (resource=%d compositor=%d) on iOS %@; mode=%d.",
+              okRes, okCmp, [[NSProcessInfo processInfo] operatingSystemVersionString], FGCurrentMode());
 
         InvalidateCache(NO);
     }

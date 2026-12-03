@@ -24,6 +24,14 @@ python3 Scripts/validate_package.py packages/local.lumid.flatglass_1.8.4+roothid
 - `layout/`：两个注入 filter、launchd job、维护脚本和设置资源。RootHide 依赖目标 bootstrap 自带的 `launchctl` 解析 jbroot 路径。标准系统框架与系统图标缓存仍用系统路径。
 - `reverse-reference/` 和 [原还原记录](FlatGlass_REVERSE_ENGINEERING.md) 是历史分析线索，不参与编译，也不保证每条伪代码都正确。
 
+## iOS 15–18 上的行为（务必先读）
+
+- **Remove Highlights（Mode 0，也是默认值）在 iOS 15–18 上本来就看不出变化。** 它只重画 iOS 26 的 Icon Composer 分层图标（`FGHasStack` 为真）；iOS 15–18 的 App 图标是扁平位图，没有可去掉的系统高光，所以 `ResourceImage` 一律透传。
+- 在 iOS 15–18 上能看到效果的只有 **Edge Only（3）** 和 **Edge and Artwork（1）**：它们走 `ISCompositor` + `ISiOSAppRecipe` 路径，给合成后的图标加描边/玻璃高光。已对照 iOS 15.3 / 16 / 17 / 18 / 26 的运行时头文件，`IFImage -initWithCGImage:scale:`、`ISCompositor -imageForSize:scale:`、`ISAssetCatalogResource -catalog/-imageName` 的签名在这些版本都一致，钩子可以安装。
+- 两个注入库只认 notify state。旧版本里 state 只由 `flatglass --watch` 守护进程发布；在 RootHide Bootstrap 等半越狱环境中守护进程经常没跑起来，state 始终为 0，模式被当作无效，**任何模式都完全透传**。现在设置面板保存时会直接发布 state，SpringBoard 启动 5 秒后若发现仍未发布，也会读取已保存的模式自行发布。
+- 注入前提：`iconservicesagent` 与 `SpringBoard` 两个系统进程都必须被注入。RootHide Bootstrap 在 iOS 15.0–15.7.x 只支持注入 App，不支持 SpringBoard/守护进程；需要 15.8+ / 16.x / 17.0 的 Bootstrap 2.x，或 Dopamine-roothide。
+- 排查：在 Console / `oslog` 中搜索 `FlatGlass:`。应看到 `IconServices hooks installed (resource=1 compositor=1) ... mode=N`（N 为 0–3）；若是 `mode=-1` 表示模式未发布；若完全没有这一行，说明 `iconservicesagent` 没有被注入。
+
 ## 验证
 
 `Tests/` 的脚本覆盖可移植的模式/尺寸逻辑和模拟的维护脚本调用，不访问真实 notifyd、SpringBoard 或 launchd。GitHub Actions 在云 Mac 构建、签名并检查包结构；**构建成功不代表真机可用**。真机还须确认设置能打开与保存、守护常驻、两个系统进程加载、支持的图标实际改变、Off 和卸载都能恢复。iOS 26 分层图标的 Mode 3 鉴于原版行为仍走扁平分支，不宣称 Edge Only 在该路径画出了边缘。

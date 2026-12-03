@@ -74,6 +74,8 @@
     BOOL ok = [@{ FGModeKey: @(mode) } writeToFile:FGPreferencesPath() atomically:YES];
     if (ok) {
         notify_post(FGSettingsChangedNotification);
+        // 守护进程不在时也要生效：设置面板自己发布 state。
+        FGPublishModeState(mode);
         return;
     }
 

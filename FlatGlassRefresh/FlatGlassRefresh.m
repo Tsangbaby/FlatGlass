@@ -22,6 +22,7 @@
 #import <notify.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import "../Shared/FGPreferences.h"
 
 // ── 全局状态（对应原 __DATA 段） ────────────────────────────────────────────
 static int      RefreshStatusToken = -1;   // 0xc110
@@ -245,6 +246,17 @@ static void StartFlatGlassRefresh(void) {
                     NSLog(@"FlatGlass Home Screen refresh: %@", e.reason);
                 }
             });
+        });
+
+        // 兜底：开机后若守护进程没把模式发布出来（state 仍为 0），由 SpringBoard
+        // 读取已保存的模式自行发布。延迟几秒，给正常运行的守护进程先发布的机会。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (FGModeStatePublished()) return;
+            FGMode mode = FGReadMode();
+            BOOL ok = FGPublishModeState(mode);
+            NSLog(@"FlatGlass: mode daemon has not published a state; SpringBoard published mode %d (%@).",
+                  (int)mode, ok ? @"ok" : @"failed");
         });
     }
 }
